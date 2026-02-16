@@ -14,7 +14,7 @@ This setup worked on the following device:
 ## What is included
 
 - `router_reboot.py`  
-  Replays the captured router login + reboot flow from your HAR (`/goform/webLogin` then `/goform/reboot`).
+  Replays router login + reboot flow (`/goform/webLogin` then `/goform/reboot`).
 
 - `router_reboot_benchmark.py`  
   Runs repeated reboot timing tests and records milestone timings to CSV.
