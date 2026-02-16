@@ -72,8 +72,13 @@ python3 router_reboot_benchmark.py --iterations 3 --interface eth0 --csv reboot_
 Watchdog (manual):
 
 ```bash
-set -a; source .env; set +a
 python3 router_watchdog.py
+```
+
+Webhook test only (no monitoring loop):
+
+```bash
+python3 router_watchdog.py --test-webhook
 ```
 
 ## systemd service

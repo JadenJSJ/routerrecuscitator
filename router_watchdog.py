@@ -6,6 +6,7 @@ import datetime as dt
 import json
 import os
 import pathlib
+import re
 import shutil
 import signal
 import socket
@@ -13,6 +14,7 @@ import subprocess
 import sys
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from dataclasses import dataclass, field
 from typing import Optional
@@ -59,6 +61,63 @@ def handle_signal(signum: int, _frame) -> None:
 def log(message: str) -> None:
     now = dt.datetime.now().astimezone().strftime("%Y-%m-%d %H:%M:%S %Z")
     print(f"[{now}] {message}", flush=True)
+
+
+def load_dotenv_file(path: pathlib.Path, override: bool = False) -> int:
+    loaded = 0
+    key_pattern = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+
+    try:
+        lines = path.read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return 0
+
+    for line_no, raw_line in enumerate(lines, start=1):
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        if line.startswith("export "):
+            line = line[len("export ") :].lstrip()
+
+        if "=" not in line:
+            log(f"Ignoring malformed .env line {line_no} in {path}: missing '='")
+            continue
+
+        key, value = line.split("=", 1)
+        key = key.strip()
+        value = value.strip()
+
+        if not key_pattern.fullmatch(key):
+            log(f"Ignoring malformed .env line {line_no} in {path}: invalid key '{key}'")
+            continue
+
+        if value and value[0] in {"'", '"'} and len(value) >= 2 and value[-1] == value[0]:
+            value = value[1:-1]
+        else:
+            value = value.split(" #", 1)[0].rstrip()
+
+        if override or key not in os.environ:
+            os.environ[key] = value
+            loaded += 1
+
+    return loaded
+
+
+def auto_load_dotenv() -> None:
+    script_dir = pathlib.Path(__file__).resolve().parent
+    candidates = [
+        pathlib.Path.cwd() / ".env",
+        script_dir / ".env",
+    ]
+
+    seen: set[pathlib.Path] = set()
+    for candidate in candidates:
+        resolved = candidate.resolve()
+        if resolved in seen or not resolved.is_file():
+            continue
+        seen.add(resolved)
+        loaded = load_dotenv_file(resolved, override=False)
+        log(f"Loaded .env from {resolved} ({loaded} variables set).")
 
 
 def utc_now() -> dt.datetime:
@@ -209,14 +268,70 @@ class CsvLogger:
 
 
 class DiscordNotifier:
+    WEBHOOK_PATH_PATTERN = re.compile(r"^/api(?:/v\d+)?/webhooks/\d+/[A-Za-z0-9._-]+/?$")
+    ALLOWED_WEBHOOK_HOSTS = {
+        "discord.com",
+        "discordapp.com",
+        "ptb.discord.com",
+        "canary.discord.com",
+    }
+    REQUEST_USER_AGENT = (
+        "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
+        "(KHTML, like Gecko) Chrome/124.0 Safari/537.36"
+    )
+
     def __init__(self, webhook_url: Optional[str], timeout_seconds: int = 8):
-        self.webhook_url = webhook_url
         self.timeout_seconds = timeout_seconds
         self.hostname = socket.gethostname()
+        self.webhook_url: Optional[str] = None
+        self._webhook_status = "disabled (not configured)"
 
-    def _send_embed(self, title: str, color: int, fields: Optional[list[dict]] = None) -> None:
+        if webhook_url:
+            candidate = webhook_url.strip()
+            is_valid, reason = self._validate_webhook_url(candidate)
+            if is_valid:
+                self.webhook_url = candidate
+                target = self._describe_webhook_target(candidate)
+                self._webhook_status = f"enabled ({target})"
+            else:
+                self._webhook_status = f"disabled (invalid URL: {reason})"
+
+    @classmethod
+    def _validate_webhook_url(cls, url: str) -> tuple[bool, str]:
+        try:
+            parsed = urllib.parse.urlparse(url)
+        except ValueError as error:
+            return False, str(error)
+
+        if parsed.scheme.lower() != "https":
+            return False, "URL must start with https://"
+
+        host = (parsed.hostname or "").lower()
+        if not host:
+            return False, "missing host"
+        if host not in cls.ALLOWED_WEBHOOK_HOSTS:
+            return False, f"host '{host}' is not a Discord webhook host"
+
+        if not cls.WEBHOOK_PATH_PATTERN.fullmatch(parsed.path):
+            return False, "path must match /api/webhooks/<id>/<token>"
+
+        return True, ""
+
+    @staticmethod
+    def _describe_webhook_target(url: str) -> str:
+        parsed = urllib.parse.urlparse(url)
+        parts = [segment for segment in parsed.path.split("/") if segment]
+        webhook_id = parts[-2] if len(parts) >= 2 else "unknown"
+        masked_id = webhook_id if len(webhook_id) <= 8 else f"{webhook_id[:8]}..."
+        return f"{parsed.hostname}/{masked_id}"
+
+    @property
+    def webhook_status(self) -> str:
+        return self._webhook_status
+
+    def _send_embed(self, title: str, color: int, fields: Optional[list[dict]] = None) -> bool:
         if not self.webhook_url:
-            return
+            return False
 
         payload = {
             "content": None,
@@ -233,25 +348,45 @@ class DiscordNotifier:
         }
 
         data = json.dumps(payload).encode("utf-8")
-        request = urllib.request.Request(
-            self.webhook_url,
-            data=data,
-            method="POST",
-            headers={"Content-Type": "application/json"},
-        )
         try:
+            request = urllib.request.Request(
+                self.webhook_url,
+                data=data,
+                method="POST",
+                headers={
+                    "Content-Type": "application/json; charset=utf-8",
+                    "Accept": "application/json",
+                    "User-Agent": self.REQUEST_USER_AGENT,
+                },
+            )
             with urllib.request.urlopen(request, timeout=self.timeout_seconds) as response:
                 response.read()
+                status = getattr(response, "status", None)
+                log(f"Webhook delivered for '{title}' (status={status}).")
+                return True
+        except ValueError as error:
+            self._webhook_status = f"disabled (invalid URL: {error})"
+            self.webhook_url = None
+            log(f"Webhook disabled due to invalid URL: {error}")
+            return False
+        except urllib.error.HTTPError as error:
+            body = error.read().decode("utf-8", errors="replace").strip()
+            if body:
+                log(f"Webhook send failed ({error.code}): {body[:200]}")
+            else:
+                log(f"Webhook send failed ({error.code}): {error.reason}")
+            return False
         except urllib.error.URLError as error:
             log(f"Webhook send failed: {error}")
+            return False
 
-    def started(self) -> None:
-        self._send_embed("▶️ Monitoring Script Started", 65392)
+    def started(self) -> bool:
+        return self._send_embed("▶️ Monitoring Script Started", 65392)
 
-    def stopped(self) -> None:
-        self._send_embed("🛑 Monitoring Script Gracefully Stopped", 15158332)
+    def stopped(self) -> bool:
+        return self._send_embed("🛑 Monitoring Script Gracefully Stopped", 15158332)
 
-    def outage_logged(self, start_utc: dt.datetime, end_utc: dt.datetime, duration_seconds: float) -> None:
+    def outage_logged(self, start_utc: dt.datetime, end_utc: dt.datetime, duration_seconds: float) -> bool:
         start_local = start_utc.astimezone().strftime("%Y-%m-%d %H:%M:%S %Z")
         end_local = end_utc.astimezone().strftime("%Y-%m-%d %H:%M:%S %Z")
         fields = [
@@ -268,23 +403,23 @@ class DiscordNotifier:
                 "value": f"**{duration_seconds:.0f} Seconds**",
             },
         ]
-        self._send_embed("🚨 Network Outage Logged", 9109504, fields=fields)
+        return self._send_embed("🚨 Network Outage Logged", 9109504, fields=fields)
 
-    def interface_missing(self, interface: str) -> None:
+    def interface_missing(self, interface: str) -> bool:
         fields = [{"name": "Interface", "value": interface[:1000]}]
-        self._send_embed("⚠️ Monitored Interface Missing", 15105570, fields=fields)
+        return self._send_embed("⚠️ Monitored Interface Missing", 15105570, fields=fields)
 
-    def interface_found(self, interface: str) -> None:
+    def interface_found(self, interface: str) -> bool:
         fields = [{"name": "Interface", "value": interface[:1000]}]
-        self._send_embed("✅ Monitored Interface Found", 5763719, fields=fields)
+        return self._send_embed("✅ Monitored Interface Found", 5763719, fields=fields)
 
-    def log_path_fallback(self, configured_path: str, active_path: str, reason: str) -> None:
+    def log_path_fallback(self, configured_path: str, active_path: str, reason: str) -> bool:
         fields = [
             {"name": "Configured path", "value": configured_path[:1000]},
             {"name": "Active path", "value": active_path[:1000]},
             {"name": "Reason", "value": reason[:1000]},
         ]
-        self._send_embed("📝 Log Path Fallback Activated", 15844367, fields=fields)
+        return self._send_embed("📝 Log Path Fallback Activated", 15844367, fields=fields)
 
     def reboot_diagnostics(
         self,
@@ -296,7 +431,7 @@ class DiscordNotifier:
         interface: str,
         internet_ip: str,
         note: Optional[str] = None,
-    ) -> None:
+    ) -> bool:
         if link_up_seconds is None:
             link_text = "N/A"
         else:
@@ -317,7 +452,11 @@ class DiscordNotifier:
         if note:
             fields.append({"name": "Note", "value": note[:1000]})
 
-        self._send_embed("🔄 Router Reboot Diagnostics", 3447003, fields=fields)
+        return self._send_embed("🔄 Router Reboot Diagnostics", 3447003, fields=fields)
+
+    def test(self) -> bool:
+        fields = [{"name": "Status", "value": "Manual webhook test trigger from router_watchdog.py"}]
+        return self._send_embed("🧪 Webhook Test", 10181046, fields=fields)
 
 
 def build_log_path_candidates(configured_path: str) -> list[pathlib.Path]:
@@ -801,6 +940,11 @@ def build_parser() -> argparse.ArgumentParser:
         default=os.environ.get("DISCORD_WEBHOOK_URL", ""),
         help="Discord webhook URL (or set DISCORD_WEBHOOK_URL env var)",
     )
+    parser.add_argument(
+        "--test-webhook",
+        action="store_true",
+        help="Send one Discord webhook test embed and exit",
+    )
     parser.add_argument("--verbose-http", action="store_true", help="Print detailed router HTTP requests")
     return parser
 
@@ -826,6 +970,7 @@ def main() -> int:
     signal.signal(signal.SIGINT, handle_signal)
     signal.signal(signal.SIGTERM, handle_signal)
 
+    auto_load_dotenv()
     args = build_parser().parse_args()
     try:
         validate_args(args)
@@ -834,8 +979,9 @@ def main() -> int:
         return 2
 
     try:
-        require_command("ping")
-        require_command("ip")
+        if not args.test_webhook:
+            require_command("ping")
+            require_command("ip")
     except RuntimeError as error:
         print(f"ERROR: {error}", file=sys.stderr)
         return 2
@@ -857,6 +1003,16 @@ def main() -> int:
         verbose_http=args.verbose_http,
     )
     notifier = DiscordNotifier(args.discord_webhook.strip() or None)
+    if args.test_webhook:
+        log(f"Discord webhook: {notifier.webhook_status}")
+        if notifier.test():
+            log("Webhook test completed successfully.")
+            return 0
+        if notifier.webhook_url is None:
+            print(f"ERROR: Cannot test webhook because it is {notifier.webhook_status}.", file=sys.stderr)
+            return 2
+        print("ERROR: Webhook test failed. Check network access and webhook URL.", file=sys.stderr)
+        return 1
     try:
         logger = create_csv_logger_with_fallback(
             configured_path=args.log_csv,
@@ -873,6 +1029,7 @@ def main() -> int:
 
     log("Router watchdog starting.")
     log(f"CSV logging to: {logger.path}")
+    log(f"Discord webhook: {notifier.webhook_status}")
     notifier.started()
     try:
         return monitor_loop(config, logger, notifier, interface_tracker)
