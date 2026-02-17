@@ -35,6 +35,7 @@ This setup worked on the following device:
 - `router_reboot.py`
 - `router_reboot_benchmark.py`
 - `router_watchdog.py`
+- `install.sh`
 - `systemd/router-watchdog.service`
 - `systemd/router-watchdog.env.example`
 
@@ -81,16 +82,75 @@ Webhook test only (no monitoring loop):
 python3 router_watchdog.py --test-webhook
 ```
 
+Simulated outage/reboot flow webhook test (includes multiple reboot attempts before recovery):
+
+```bash
+python3 router_watchdog.py --test-webhook-flow --test-webhook-reboots 3
+```
+
+All webhook types test (sends one example of every embed type):
+
+```bash
+python3 router_watchdog.py --test-webhook-all
+```
+
+## Discord webhook behavior
+
+Webhook URL can be passed via `--discord-webhook` or `DISCORD_WEBHOOK_URL`.
+
+During real outage recovery, when internet stays down after a reboot, the watchdog:
+
+1. writes a CSV row with state `ping_recovery_timeout_rebooting_again`,
+2. sends a `🔄 Router Reboot Diagnostics` webhook with `reboot_status=recovery_timeout`,
+3. sends another reboot request and repeats.
+
+The `🚨 Network Outage Logged` webhook is sent only when internet actually recovers.
+
+Webhook types currently emitted by the watchdog:
+
+- `▶️ Monitoring Script Started`
+- `🛑 Monitoring Script Gracefully Stopped`
+- `🚨 Network Outage Logged`
+- `🔄 Router Reboot Diagnostics`
+- `⚠️ Monitored Interface Missing`
+- `✅ Monitored Interface Found`
+- `📝 Log Path Fallback Activated`
+- `🧪 Webhook Test`
+
+Webhook test modes (mutually exclusive):
+
+- `--test-webhook`: single `🧪 Webhook Test` embed
+- `--test-webhook-flow`: simulated started -> repeated reboot diagnostics -> outage logged -> stopped flow
+- `--test-webhook-all`: one example of every webhook type
+
+`--test-webhook-reboots N` controls how many reboot diagnostics are sent during `--test-webhook-flow` (default: `3`).
+
 ## systemd service
 
 Install:
 
 ```bash
+REPO_PATH=/absolute/path/to/routerrecuscitator
+sudo "$REPO_PATH"/install.sh
+```
+
+Update (run again from a newer checkout):
+
+```bash
+REPO_PATH=/absolute/path/to/routerrecuscitator
+sudo "$REPO_PATH"/install.sh
+```
+
+Manual install/update with explicit path (if you do not use the script):
+
+```bash
+REPO_PATH=/absolute/path/to/routerrecuscitator
 sudo mkdir -p /opt/routerrecuscitator
-sudo rsync -a ./ /opt/routerrecuscitator/
+sudo cp -a "$REPO_PATH"/. /opt/routerrecuscitator/
 sudo ln -sf /opt/routerrecuscitator/systemd/router-watchdog.service /etc/systemd/system/router-watchdog.service
 sudo systemctl daemon-reload
 sudo systemctl enable --now router-watchdog.service
+sudo systemctl restart router-watchdog.service
 ```
 
 Manage:

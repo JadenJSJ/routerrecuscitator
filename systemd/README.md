@@ -1,14 +1,25 @@
 # Router Watchdog systemd setup
 
-1. Copy this repository to a stable location, e.g. `/opt/routerrecuscitator`.
-2. Copy `systemd/router-watchdog.env.example` to `/etc/router-watchdog.env`.
-3. Edit `/etc/router-watchdog.env` with your credentials and optional webhook URL.
-4. Install the service file:
+1. Run the installer from this repository:
 
 ```bash
+REPO_PATH=/absolute/path/to/routerrecuscitator
+sudo "$REPO_PATH"/install.sh
+```
+
+2. Edit `/etc/router-watchdog.env` with your credentials and optional webhook URL.
+
+If you prefer not to use the installer script, manual setup is:
+
+```bash
+REPO_PATH=/absolute/path/to/routerrecuscitator
+sudo mkdir -p /opt/routerrecuscitator
+sudo cp -a "$REPO_PATH"/. /opt/routerrecuscitator/
+if [ ! -f /etc/router-watchdog.env ]; then sudo cp /opt/routerrecuscitator/systemd/router-watchdog.env.example /etc/router-watchdog.env; fi
 sudo ln -sf /opt/routerrecuscitator/systemd/router-watchdog.service /etc/systemd/system/router-watchdog.service
 sudo systemctl daemon-reload
 sudo systemctl enable --now router-watchdog.service
+sudo systemctl restart router-watchdog.service
 ```
 
 ## Useful commands

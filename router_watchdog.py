@@ -945,6 +945,25 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Send one Discord webhook test embed and exit",
     )
+    parser.add_argument(
+        "--test-webhook-flow",
+        action="store_true",
+        help=(
+            "Send a simulated outage/reboot webhook flow and exit "
+            "(includes repeated reboot diagnostics before recovery)"
+        ),
+    )
+    parser.add_argument(
+        "--test-webhook-all",
+        action="store_true",
+        help="Send one example of every webhook type and exit",
+    )
+    parser.add_argument(
+        "--test-webhook-reboots",
+        type=int,
+        default=3,
+        help="Number of simulated reboot attempts for --test-webhook-flow (default: 3)",
+    )
     parser.add_argument("--verbose-http", action="store_true", help="Print detailed router HTTP requests")
     return parser
 
@@ -964,6 +983,126 @@ def validate_args(args: argparse.Namespace) -> None:
         raise ValueError("--reboot-retry-delay must be >= 0")
     if args.router_timeout <= 0:
         raise ValueError("--router-timeout must be > 0")
+    if args.test_webhook_reboots <= 0:
+        raise ValueError("--test-webhook-reboots must be > 0")
+
+
+def _run_test_event(name: str, sender) -> bool:
+    log(f"Sending webhook test event: {name}")
+    ok = sender()
+    if not ok:
+        log(f"Webhook test event failed: {name}")
+    return ok
+
+
+def run_webhook_test_all(notifier: DiscordNotifier, interface: str, internet_ip: str) -> bool:
+    now = utc_now()
+    start_utc = now - dt.timedelta(minutes=4, seconds=18)
+    end_utc = now - dt.timedelta(minutes=1, seconds=2)
+    duration_seconds = (end_utc - start_utc).total_seconds()
+
+    events = [
+        ("script started", notifier.started),
+        ("generic test", notifier.test),
+        ("interface missing", lambda: notifier.interface_missing(interface)),
+        ("interface found", lambda: notifier.interface_found(interface)),
+        (
+            "log path fallback",
+            lambda: notifier.log_path_fallback(
+                configured_path="/var/log/router_watchdog_events.csv",
+                active_path=str(pathlib.Path.cwd() / DEFAULT_LOG_FILENAME),
+                reason="simulated permission denied on configured path",
+            ),
+        ),
+        (
+            "reboot diagnostics",
+            lambda: notifier.reboot_diagnostics(
+                link_up_seconds=7.320,
+                ping_recover_seconds=10.640,
+                ping_window_seconds=50.0,
+                attempt=1,
+                reboot_status="success",
+                interface=interface,
+                internet_ip=internet_ip,
+                note="simulated successful reboot recovery",
+            ),
+        ),
+        (
+            "outage logged",
+            lambda: notifier.outage_logged(
+                start_utc=start_utc,
+                end_utc=end_utc,
+                duration_seconds=duration_seconds,
+            ),
+        ),
+        ("script stopped", notifier.stopped),
+    ]
+
+    for name, sender in events:
+        if not _run_test_event(name, sender):
+            return False
+    return True
+
+
+def run_webhook_test_flow(
+    notifier: DiscordNotifier,
+    interface: str,
+    internet_ip: str,
+    reboot_attempts: int,
+) -> bool:
+    start_utc = utc_now() - dt.timedelta(seconds=90 + (reboot_attempts * 35))
+    if not _run_test_event("script started", notifier.started):
+        return False
+
+    for attempt in range(1, reboot_attempts + 1):
+        if attempt < reboot_attempts:
+            if not _run_test_event(
+                f"reboot diagnostics attempt {attempt}/{reboot_attempts}",
+                lambda current_attempt=attempt: notifier.reboot_diagnostics(
+                    link_up_seconds=6.0 + current_attempt,
+                    ping_recover_seconds=None,
+                    ping_window_seconds=50.0,
+                    attempt=current_attempt,
+                    reboot_status="recovery_timeout",
+                    interface=interface,
+                    internet_ip=internet_ip,
+                    note=f"simulated: internet still down after reboot attempt {current_attempt}",
+                ),
+            ):
+                return False
+            continue
+
+        if not _run_test_event(
+            f"reboot diagnostics attempt {attempt}/{reboot_attempts}",
+            lambda current_attempt=attempt: notifier.reboot_diagnostics(
+                link_up_seconds=5.8,
+                ping_recover_seconds=11.2,
+                ping_window_seconds=50.0,
+                attempt=current_attempt,
+                reboot_status="success",
+                interface=interface,
+                internet_ip=internet_ip,
+                note="simulated: connectivity recovered",
+            ),
+        ):
+            return False
+
+    end_utc = utc_now()
+    duration_seconds = (end_utc - start_utc).total_seconds()
+    if not _run_test_event(
+        "outage logged",
+        lambda: notifier.outage_logged(
+            start_utc=start_utc,
+            end_utc=end_utc,
+            duration_seconds=duration_seconds,
+        ),
+    ):
+        return False
+
+    if not _run_test_event("script stopped", notifier.stopped):
+        return False
+
+    return True
 
 
 def main() -> int:
@@ -978,8 +1117,24 @@ def main() -> int:
         print(f"ERROR: {error}", file=sys.stderr)
         return 2
 
+    test_mode_count = sum(
+        bool(mode)
+        for mode in (
+            args.test_webhook,
+            args.test_webhook_flow,
+            args.test_webhook_all,
+        )
+    )
+    if test_mode_count > 1:
+        print(
+            "ERROR: Choose only one of --test-webhook, --test-webhook-flow, or --test-webhook-all.",
+            file=sys.stderr,
+        )
+        return 2
+    test_mode_active = test_mode_count == 1
+
     try:
-        if not args.test_webhook:
+        if not test_mode_active:
             require_command("ping")
             require_command("ip")
     except RuntimeError as error:
@@ -1003,14 +1158,30 @@ def main() -> int:
         verbose_http=args.verbose_http,
     )
     notifier = DiscordNotifier(args.discord_webhook.strip() or None)
-    if args.test_webhook:
+    if test_mode_active:
         log(f"Discord webhook: {notifier.webhook_status}")
-        if notifier.test():
-            log("Webhook test completed successfully.")
-            return 0
         if notifier.webhook_url is None:
             print(f"ERROR: Cannot test webhook because it is {notifier.webhook_status}.", file=sys.stderr)
             return 2
+        if args.test_webhook:
+            success = _run_test_event("generic test", notifier.test)
+        elif args.test_webhook_flow:
+            success = run_webhook_test_flow(
+                notifier=notifier,
+                interface=args.interface,
+                internet_ip=args.internet_ip,
+                reboot_attempts=args.test_webhook_reboots,
+            )
+        else:
+            success = run_webhook_test_all(
+                notifier=notifier,
+                interface=args.interface,
+                internet_ip=args.internet_ip,
+            )
+
+        if success:
+            log("Webhook test completed successfully.")
+            return 0
         print("ERROR: Webhook test failed. Check network access and webhook URL.", file=sys.stderr)
         return 1
     try:
